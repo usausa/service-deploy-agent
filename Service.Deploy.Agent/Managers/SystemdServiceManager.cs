@@ -6,7 +6,7 @@ using Service.Deploy.Agent.Settings;
 
 public sealed class SystemdServiceManager : IServiceManager
 {
-    public async ValueTask<bool> StartAsync(ServiceEntry entry, CancellationToken cancel)
+    public async ValueTask<ServiceOperationResult> StartAsync(ServiceEntry entry, CancellationToken cancel)
     {
         using var chmod = new Process();
         chmod.StartInfo = new ProcessStartInfo
@@ -18,7 +18,7 @@ public sealed class SystemdServiceManager : IServiceManager
         await chmod.WaitForExitAsync(cancel);
         if (chmod.ExitCode != 0)
         {
-            return false;
+            return ServiceOperationResult.Failure($"chmod failed with exit code {chmod.ExitCode}.");
         }
 
         using var service = new Process();
@@ -29,15 +29,12 @@ public sealed class SystemdServiceManager : IServiceManager
         };
         service.Start();
         await service.WaitForExitAsync(cancel);
-        if (service.ExitCode != 0)
-        {
-            return false;
-        }
-
-        return true;
+        return (service.ExitCode == 0)
+            ? ServiceOperationResult.Success
+            : ServiceOperationResult.Failure($"systemctl start failed with exit code {service.ExitCode}.");
     }
 
-    public async ValueTask<bool> StopAsync(ServiceEntry entry, CancellationToken cancel)
+    public async ValueTask<ServiceOperationResult> StopAsync(ServiceEntry entry, CancellationToken cancel)
     {
         using var service = new Process();
         service.StartInfo = new ProcessStartInfo
@@ -47,11 +44,8 @@ public sealed class SystemdServiceManager : IServiceManager
         };
         service.Start();
         await service.WaitForExitAsync(cancel);
-        if (service.ExitCode != 0)
-        {
-            return false;
-        }
-
-        return true;
+        return (service.ExitCode == 0)
+            ? ServiceOperationResult.Success
+            : ServiceOperationResult.Failure($"systemctl stop failed with exit code {service.ExitCode}.");
     }
 }

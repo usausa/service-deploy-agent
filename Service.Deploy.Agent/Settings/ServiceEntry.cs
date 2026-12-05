@@ -11,4 +11,10 @@ public sealed class ServiceEntry
     public string Directory { get; set; } = default!;
 
     public string BinPath { get; set; } = default!;
+
+    public int StartTimeoutSeconds { get; set; } = 30;
+
+    public int StopTimeoutSeconds { get; set; } = 30;
+
+    public int StartStabilizationSeconds { get; set; } = 2;
 }

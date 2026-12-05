@@ -5,11 +5,13 @@
     <File Path=".gitignore" />
     <File Path=".globalconfig" />
     <File Path="AGENTS.md" />
+    <File Path="CodeCoverage.runsettings" />
     <File Path="Directory.Build.props" />
     <File Path="Directory.Build.targets" />
     <File Path="LICENSE" />
     <File Path="README.md" />
   </Folder>
   <Project Path="Service.Deploy.Agent/Service.Deploy.Agent.csproj" />
+  <Project Path="Service.Deploy.Agent.Tests/Service.Deploy.Agent.Tests.csproj" />
   <Project Path="Service.Deploy.Client/Service.Deploy.Client.csproj" />
 </Solution>

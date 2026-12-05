@@ -1,6 +1,9 @@
 namespace Service.Deploy.Agent.Controllers;
 
+using System.Collections.Concurrent;
+using System.ComponentModel;
 using System.IO.Compression;
+using System.Security;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -16,9 +19,12 @@ using Service.Deploy.Agent.Settings;
 [Route("[controller]/[action]")]
 public sealed class DeployController : ControllerBase
 {
-    private const int DeleteRetryCount = 15;
+    private const int FileOperationRetryCount = 15;
 
-    private static readonly TimeSpan DeleteRetryInterval = TimeSpan.FromSeconds(1);
+    private static readonly ConcurrentDictionary<string, SemaphoreSlim> DeploymentLocks =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly TimeSpan FileOperationRetryInterval = TimeSpan.FromSeconds(1);
 
     private readonly ILogger<DeployController> log;
 
@@ -58,43 +64,238 @@ public sealed class DeployController : ControllerBase
             return BadRequest();
         }
 
-        // Checked before stopping
-        if (String.IsNullOrWhiteSpace(entry.BinPath) || !IsDeployableDirectory(entry.Directory))
+        if (!IsServiceEntryValid(entry))
         {
             log.WarnDeployEntryIsInvalid(name);
             return Problem("Service entry is not configured correctly.");
         }
 
-        // Stop service
-        if (!await serviceManager.StopAsync(entry, cancel))
+        var deploymentLock = DeploymentLocks.GetOrAdd(entry.Name, static _ => new SemaphoreSlim(1, 1));
+        await deploymentLock.WaitAsync(cancel);
+        try
         {
-            log.WarnStopServiceFailed(name);
-            return Problem("Stop service failed.");
+            return await DeployAsync(entry, archive, cancel);
+        }
+        finally
+        {
+            deploymentLock.Release();
+        }
+    }
+
+    private async ValueTask<IActionResult> DeployAsync(
+        ServiceEntry entry,
+        IFormFile archive,
+        CancellationToken cancel)
+    {
+        var parent = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(entry.Directory))!;
+        var directoryName = Path.GetFileName(Path.TrimEndingDirectorySeparator(entry.Directory));
+        var id = Guid.NewGuid().ToString("N");
+        var stagedDirectory = Path.Combine(parent, $".{directoryName}.deploy-{id}");
+        var backupDirectory = Path.Combine(parent, $".{directoryName}.backup-{id}");
+        var failedDirectory = Path.Combine(parent, $".{directoryName}.failed-{id}");
+
+        Directory.CreateDirectory(parent);
+        if (!await ExtractArchiveAsync(entry, archive, stagedDirectory, cancel))
+        {
+            if (!await DeleteDirectoryAsync(stagedDirectory, CancellationToken.None))
+            {
+                log.WarnDeleteDirectoryFailed(entry.Name, stagedDirectory);
+            }
+
+            return Problem("Archive extraction failed.");
         }
 
-        // Extract archive
-        if (!await DeleteDirectoryAsync(entry.Directory, cancel))
+        try
         {
-            log.WarnDeleteDirectoryFailed(name, entry.Directory);
-            _ = await serviceManager.StartAsync(entry, cancel);
-            return Problem("Delete directory failed.");
+            cancel.ThrowIfCancellationRequested();
+        }
+        catch (OperationCanceledException)
+        {
+            await DeleteStagedDirectoryAsync(entry.Name, stagedDirectory);
+            throw;
         }
 
-        Directory.CreateDirectory(entry.Directory);
-
-        await using var stream = archive.OpenReadStream();
-        await using var zip = new ZipArchive(stream, ZipArchiveMode.Read);
-        await zip.ExtractToDirectoryAsync(entry.Directory, cancel);
-
-        // Start service
-        if (!await serviceManager.StartAsync(entry, cancel))
+        var recovery = CancellationToken.None;
+        var stop = await serviceManager.StopAsync(entry, recovery);
+        if (!stop.Succeeded)
         {
-            log.WarnStartServiceFailed(name);
-            return Problem("Start service failed.");
+            log.WarnStopServiceFailed(entry.Name, stop.Error);
+            await DeleteStagedDirectoryAsync(entry.Name, stagedDirectory);
+            return Problem($"Stop service failed: {stop.Error}");
         }
 
-        log.InfoDeployUpdateSuccess(name);
-        return Ok("Update success.");
+        var originalMoved = false;
+        var replacementMoved = false;
+        try
+        {
+            if (Directory.Exists(entry.Directory))
+            {
+                if (!await MoveDirectoryAsync(entry.Directory, backupDirectory, recovery))
+                {
+                    throw new IOException($"Move original directory failed: {entry.Directory}");
+                }
+
+                originalMoved = true;
+            }
+
+            if (!await MoveDirectoryAsync(stagedDirectory, entry.Directory, recovery))
+            {
+                throw new IOException($"Move staged directory failed: {stagedDirectory}");
+            }
+
+            replacementMoved = true;
+
+            var start = await serviceManager.StartAsync(entry, recovery);
+            if (!start.Succeeded)
+            {
+                throw new InvalidOperationException($"Start updated service failed: {start.Error}");
+            }
+
+            if (originalMoved && !await DeleteDirectoryAsync(backupDirectory, recovery))
+            {
+                log.WarnDeleteDirectoryFailed(entry.Name, backupDirectory);
+            }
+
+            log.InfoDeployUpdateSuccess(entry.Name);
+            return Ok("Update success.");
+        }
+        catch (Exception exception) when (exception is IOException
+                                          or UnauthorizedAccessException
+                                          or InvalidOperationException
+                                          or Win32Exception)
+        {
+            log.ErrorDeployFailed(entry.Name, exception);
+            var restore = await RecoverAsync(
+                entry,
+                originalMoved,
+                replacementMoved,
+                backupDirectory,
+                failedDirectory);
+            if (!restore.Succeeded)
+            {
+                log.ErrorDeployRecoveryFailed(entry.Name, restore.Error);
+                return Problem($"Deploy failed and recovery was unsuccessful: {restore.Error}");
+            }
+
+            log.InfoDeployRecoverySuccess(entry.Name);
+            return Problem($"Deploy failed; previous version was restored: {exception.Message}");
+        }
+        finally
+        {
+            await DeleteStagedDirectoryAsync(entry.Name, stagedDirectory);
+        }
+    }
+
+    private async ValueTask<bool> ExtractArchiveAsync(
+        ServiceEntry entry,
+        IFormFile archive,
+        string stagedDirectory,
+        CancellationToken cancel)
+    {
+        try
+        {
+            Directory.CreateDirectory(stagedDirectory);
+            await using var stream = archive.OpenReadStream();
+            await using var zip = new ZipArchive(stream, ZipArchiveMode.Read);
+            await zip.ExtractToDirectoryAsync(stagedDirectory, cancel);
+
+            var stagedBinPath = GetStagedBinPath(entry.Directory, entry.BinPath, stagedDirectory);
+            if (String.IsNullOrEmpty(stagedBinPath) || !System.IO.File.Exists(stagedBinPath))
+            {
+                log.WarnStagedExecutableNotFound(entry.Name, entry.BinPath);
+                return false;
+            }
+
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            await DeleteStagedDirectoryAsync(entry.Name, stagedDirectory);
+            throw;
+        }
+        catch (Exception exception) when (exception is IOException
+                                          or UnauthorizedAccessException
+                                          or SecurityException
+                                          or InvalidDataException
+                                          or ArgumentException)
+        {
+            log.ErrorArchiveExtractionFailed(entry.Name, exception);
+            return false;
+        }
+    }
+
+    private async ValueTask<ServiceOperationResult> RecoverAsync(
+        ServiceEntry entry,
+        bool originalMoved,
+        bool replacementMoved,
+        string backupDirectory,
+        string failedDirectory)
+    {
+        var errors = new List<string>();
+        var stop = await serviceManager.StopAsync(entry, CancellationToken.None);
+        if (!stop.Succeeded)
+        {
+            errors.Add($"Stop updated service: {stop.Error}");
+        }
+
+        if (replacementMoved)
+        {
+            if (!await MoveDirectoryAsync(entry.Directory, failedDirectory, CancellationToken.None))
+            {
+                errors.Add($"Move failed deployment to {failedDirectory}");
+            }
+        }
+
+        if (originalMoved)
+        {
+            if (!await MoveDirectoryAsync(backupDirectory, entry.Directory, CancellationToken.None))
+            {
+                errors.Add($"Restore previous version from {backupDirectory}");
+            }
+        }
+
+        var start = await serviceManager.StartAsync(entry, CancellationToken.None);
+        if (!start.Succeeded)
+        {
+            errors.Add($"Start restored service: {start.Error}");
+        }
+
+        return (errors.Count == 0)
+            ? ServiceOperationResult.Success
+            : ServiceOperationResult.Failure(String.Join("; ", errors));
+    }
+
+    private async ValueTask DeleteStagedDirectoryAsync(string name, string stagedDirectory)
+    {
+        if (!await DeleteDirectoryAsync(stagedDirectory, CancellationToken.None))
+        {
+            log.WarnDeleteDirectoryFailed(name, stagedDirectory);
+        }
+    }
+
+    private static bool IsServiceEntryValid(ServiceEntry entry)
+    {
+        if (!IsDeployableDirectory(entry.Directory) || !Path.IsPathFullyQualified(entry.BinPath))
+        {
+            return false;
+        }
+
+        var relative = Path.GetRelativePath(entry.Directory, entry.BinPath);
+        return !Path.IsPathRooted(relative) &&
+               !String.Equals(relative, ".", StringComparison.Ordinal) &&
+               !relative.Equals("..", StringComparison.Ordinal) &&
+               !relative.StartsWith($"..{Path.DirectorySeparatorChar}", StringComparison.Ordinal);
+    }
+
+    private static string? GetStagedBinPath(string directory, string binPath, string stagedDirectory)
+    {
+        var relative = Path.GetRelativePath(directory, binPath);
+        if (Path.IsPathRooted(relative) || relative.StartsWith($"..{Path.DirectorySeparatorChar}", StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        return Path.Combine(stagedDirectory, relative);
     }
 
     private static bool IsDeployableDirectory(string? path)
@@ -107,7 +308,7 @@ public sealed class DeployController : ControllerBase
         try
         {
             var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
-            var pathRoot = Path.TrimEndingDirectorySeparator(Path.GetPathRoot(full) ?? string.Empty);
+            var pathRoot = Path.TrimEndingDirectorySeparator(Path.GetPathRoot(full) ?? String.Empty);
             return !String.Equals(full, pathRoot, StringComparison.OrdinalIgnoreCase);
         }
         catch (ArgumentException)
@@ -126,13 +327,41 @@ public sealed class DeployController : ControllerBase
         return CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(expected), Encoding.UTF8.GetBytes(actual));
     }
 
-    private static async ValueTask<bool> DeleteDirectoryAsync(string path, CancellationToken cancel)
+    private static async ValueTask<bool> MoveDirectoryAsync(
+        string source,
+        string destination,
+        CancellationToken cancel)
     {
-        for (var i = 0; i < DeleteRetryCount; i++)
+        for (var i = 0; i < FileOperationRetryCount; i++)
         {
             if (i > 0)
             {
-                await Task.Delay(DeleteRetryInterval, cancel);
+                await Task.Delay(FileOperationRetryInterval, cancel);
+            }
+
+            try
+            {
+                Directory.Move(source, destination);
+                return true;
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+        }
+
+        return false;
+    }
+
+    private static async ValueTask<bool> DeleteDirectoryAsync(string path, CancellationToken cancel)
+    {
+        for (var i = 0; i < FileOperationRetryCount; i++)
+        {
+            if (i > 0)
+            {
+                await Task.Delay(FileOperationRetryInterval, cancel);
             }
 
             try
@@ -146,7 +375,6 @@ public sealed class DeployController : ControllerBase
             }
             catch (IOException)
             {
-                // Retry
             }
             catch (UnauthorizedAccessException)
             {

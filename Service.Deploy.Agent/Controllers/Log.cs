@@ -21,10 +21,22 @@ public static partial class Log
     [LoggerMessage(Level = LogLevel.Warning, Message = "Deploy entry is invalid. name=[{name}]")]
     public static partial void WarnDeployEntryIsInvalid(this ILogger logger, string name);
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "Stop service failed. name=[{name}]")]
-    public static partial void WarnStopServiceFailed(this ILogger logger, string name);
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Stop service failed. name=[{name}], error=[{error}]")]
+    public static partial void WarnStopServiceFailed(this ILogger logger, string name, string? error);
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "Start service failed. name=[{name}]")]
-    public static partial void WarnStartServiceFailed(this ILogger logger, string name);
+    [LoggerMessage(Level = LogLevel.Error, Message = "Deploy failed. name=[{name}]")]
+    public static partial void ErrorDeployFailed(this ILogger logger, string name, Exception exception);
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "Deploy recovery failed. name=[{name}], error=[{error}]")]
+    public static partial void ErrorDeployRecoveryFailed(this ILogger logger, string name, string? error);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "Deploy recovery success. name=[{name}]")]
+    public static partial void InfoDeployRecoverySuccess(this ILogger logger, string name);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Staged executable not found. name=[{name}], binPath=[{binPath}]")]
+    public static partial void WarnStagedExecutableNotFound(this ILogger logger, string name, string binPath);
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "Archive extraction failed. name=[{name}]")]
+    public static partial void ErrorArchiveExtractionFailed(this ILogger logger, string name, Exception exception);
 }
 #pragma warning restore SYSLIB1006

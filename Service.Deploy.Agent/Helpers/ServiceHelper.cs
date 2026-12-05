@@ -1,15 +1,16 @@
 #pragma warning disable CA1416
 namespace Service.Deploy.Agent.Helpers;
 
-using System.Diagnostics;
-using System.Threading;
-using System.Threading.Tasks;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
 
 using Windows.Win32;
 using Windows.Win32.System.Services;
 
 public static class ServiceHelper
 {
+    private const uint ScManagerConnect = 1;
+
     public static bool CreateService(string serviceName, string displayName, string binPath)
     {
         using var scManager = PInvoke.OpenSCManager(null, null, PInvoke.SC_MANAGER_CREATE_SERVICE);
@@ -54,91 +55,88 @@ public static class ServiceHelper
         return PInvoke.DeleteService(service);
     }
 
-    // ReSharper disable once RedundantUnsafeContext
-    public static unsafe bool StartService(string serviceName)
+    internal static ServiceCommandResult StartService(string serviceName)
     {
-        using var scManager = PInvoke.OpenSCManager(null, null, PInvoke.SC_MANAGER_CREATE_SERVICE);
+        using var scManager = PInvoke.OpenSCManager(null, null, ScManagerConnect);
         if (scManager.IsInvalid)
         {
-            return false;
+            return ServiceCommandResult.FromLastError();
         }
 
         using var service = PInvoke.OpenService(scManager, serviceName, PInvoke.SERVICE_START);
         if (service.IsInvalid)
         {
-            return false;
+            return ServiceCommandResult.FromLastError();
         }
 
-        var hService = new SC_HANDLE(service.DangerousGetHandle());
-        return PInvoke.StartService(hService, 0, null);
+        unsafe
+        {
+            var hService = new SC_HANDLE(service.DangerousGetHandle());
+            return PInvoke.StartService(hService, 0, null)
+                ? ServiceCommandResult.Success
+                : ServiceCommandResult.FromLastError();
+        }
     }
 
-    public static bool StopService(string serviceName)
+    internal static ServiceCommandResult StopService(string serviceName)
     {
-        using var scManager = PInvoke.OpenSCManager(null, null, PInvoke.SC_MANAGER_CREATE_SERVICE);
+        using var scManager = PInvoke.OpenSCManager(null, null, ScManagerConnect);
         if (scManager.IsInvalid)
         {
-            return false;
+            return ServiceCommandResult.FromLastError();
         }
 
-        using var service = PInvoke.OpenService(scManager, serviceName, PInvoke.SERVICE_STOP);
+        using var service = PInvoke.OpenService(scManager, serviceName, PInvoke.SERVICE_STOP | PInvoke.SERVICE_QUERY_STATUS);
         if (service.IsInvalid)
         {
-            return false;
+            return ServiceCommandResult.FromLastError();
         }
 
-        return PInvoke.ControlService(service, PInvoke.SERVICE_CONTROL_STOP, out _);
+        return PInvoke.ControlService(service, PInvoke.SERVICE_CONTROL_STOP, out _)
+            ? ServiceCommandResult.Success
+            : ServiceCommandResult.FromLastError();
     }
 
-    public static bool IsStopped(string serviceName)
+    internal static ServiceStatusResult QueryStatus(string serviceName)
     {
-        using var scManager = PInvoke.OpenSCManager(null, null, PInvoke.SC_MANAGER_CREATE_SERVICE);
+        using var scManager = PInvoke.OpenSCManager(null, null, ScManagerConnect);
         if (scManager.IsInvalid)
         {
-            return false;
+            return ServiceStatusResult.FromLastError();
         }
 
         using var service = PInvoke.OpenService(scManager, serviceName, PInvoke.SERVICE_QUERY_STATUS);
         if (service.IsInvalid)
         {
-            return false;
+            return ServiceStatusResult.FromLastError();
         }
 
-        return PInvoke.QueryServiceStatus(service, out var status) &&
-               (status.dwCurrentState == SERVICE_STATUS_CURRENT_STATE.SERVICE_STOPPED);
+        return PInvoke.QueryServiceStatus(service, out var status)
+            ? ServiceStatusResult.Success(status.dwCurrentState)
+            : ServiceStatusResult.FromLastError();
     }
 
-    public static async ValueTask<bool> WaitForStopAsync(string serviceName, int timeout, CancellationToken cancel = default)
+    internal readonly record struct ServiceCommandResult(bool Succeeded, int ErrorCode)
     {
-        using var scManager = PInvoke.OpenSCManager(null, null, PInvoke.SC_MANAGER_CREATE_SERVICE);
-        if (scManager.IsInvalid)
-        {
-            return false;
-        }
+        public static ServiceCommandResult Success => new(true, 0);
 
-        using var service = PInvoke.OpenService(scManager, serviceName, PInvoke.SERVICE_QUERY_STATUS);
-        if (service.IsInvalid)
-        {
-            return false;
-        }
+        public string Error => new Win32Exception(ErrorCode).Message;
 
-        var watch = Stopwatch.StartNew();
-        do
-        {
-            if (!PInvoke.QueryServiceStatus(service, out var status))
-            {
-                return false;
-            }
+        public static ServiceCommandResult FromLastError() => new(false, Marshal.GetLastPInvokeError());
+    }
 
-            if (status.dwCurrentState == SERVICE_STATUS_CURRENT_STATE.SERVICE_STOPPED)
-            {
-                return true;
-            }
+    internal readonly record struct ServiceStatusResult(
+        bool Succeeded,
+        SERVICE_STATUS_CURRENT_STATE State,
+        int ErrorCode)
+    {
+        public static ServiceStatusResult Success(SERVICE_STATUS_CURRENT_STATE state) => new(true, state, 0);
 
-            await Task.Delay(50, cancel);
-        }
-        while (watch.ElapsedMilliseconds < timeout);
+        public string Error => new Win32Exception(ErrorCode).Message;
 
-        return false;
+        public static ServiceStatusResult FromLastError() => new(
+            false,
+            default,
+            Marshal.GetLastPInvokeError());
     }
 }

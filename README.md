@@ -29,7 +29,10 @@ Edit services.json.
         "Display": "Sample Service",
         "Token": "xxxxxxxxxx",
         "Directory": "D:\\WebApplication",
-        "BinPath": "D:\\WebApplication\\WebApplication.exe"
+        "BinPath": "D:\\WebApplication\\WebApplication.exe",
+        "StartTimeoutSeconds": 30,
+        "StopTimeoutSeconds": 30,
+        "StartStabilizationSeconds": 2
       }
     ]
   }
@@ -41,6 +44,8 @@ The target service must be registered before the first deploy. The agent only st
 ```
 sc create WebApp binPath=D:\WebApplication\WebApplication.exe start=auto
 ```
+
+The agent validates and extracts an archive before stopping the service. Deployments for the same service run serially, and a failed start restores the previous version.
 
 ## Setting certificate
 
