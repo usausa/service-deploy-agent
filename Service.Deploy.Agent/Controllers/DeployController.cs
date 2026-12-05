@@ -260,6 +260,11 @@ public sealed class DeployController : ControllerBase
             errors.Add($"Start restored service: {start.Error}");
         }
 
+        if ((errors.Count == 0) && !await DeleteDirectoryAsync(failedDirectory, CancellationToken.None))
+        {
+            log.WarnDeleteDirectoryFailed(entry.Name, failedDirectory);
+        }
+
         return (errors.Count == 0)
             ? ServiceOperationResult.Success
             : ServiceOperationResult.Failure(String.Join("; ", errors));

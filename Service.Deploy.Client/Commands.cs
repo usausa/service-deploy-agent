@@ -32,8 +32,8 @@ public sealed class ConfigCommand;
 
 public abstract class ConfigCommandBase
 {
-    [Option<string>("--config", "-c", Description = "Config file", Required = true)]
-    public string Config { get; set; } = default!;
+    [Option<string>("--config", "-c", Description = "Config file")]
+    public string? Config { get; set; }
 }
 
 // Config Update

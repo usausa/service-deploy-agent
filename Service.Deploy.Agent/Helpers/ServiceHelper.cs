@@ -112,7 +112,10 @@ public static class ServiceHelper
         }
 
         return PInvoke.QueryServiceStatus(service, out var status)
-            ? ServiceStatusResult.Success(status.dwCurrentState)
+            ? ServiceStatusResult.Success(
+                status.dwCurrentState,
+                status.dwWin32ExitCode,
+                status.dwServiceSpecificExitCode)
             : ServiceStatusResult.FromLastError();
     }
 
@@ -128,15 +131,23 @@ public static class ServiceHelper
     internal readonly record struct ServiceStatusResult(
         bool Succeeded,
         SERVICE_STATUS_CURRENT_STATE State,
+        uint Win32ExitCode,
+        uint ServiceSpecificExitCode,
         int ErrorCode)
     {
-        public static ServiceStatusResult Success(SERVICE_STATUS_CURRENT_STATE state) => new(true, state, 0);
+        public static ServiceStatusResult Success(
+            SERVICE_STATUS_CURRENT_STATE state,
+            uint win32ExitCode,
+            uint serviceSpecificExitCode) =>
+            new(true, state, win32ExitCode, serviceSpecificExitCode, 0);
 
         public string Error => new Win32Exception(ErrorCode).Message;
 
         public static ServiceStatusResult FromLastError() => new(
             false,
             default,
+            0,
+            0,
             Marshal.GetLastPInvokeError());
     }
 }

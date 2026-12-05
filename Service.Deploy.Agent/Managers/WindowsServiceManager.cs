@@ -25,6 +25,7 @@ public sealed class WindowsServiceManager : IServiceManager
     {
         var timeout = Stopwatch.StartNew();
         DateTimeOffset? stabilization = null;
+        var startIssued = false;
         var stabilizationDuration = TimeSpan.FromSeconds(Math.Max(0, entry.StartStabilizationSeconds));
         var timeoutDuration = TimeSpan.FromSeconds(Math.Max(1, entry.StartTimeoutSeconds));
 
@@ -50,6 +51,12 @@ public sealed class WindowsServiceManager : IServiceManager
 
                 case SERVICE_STATUS_CURRENT_STATE.SERVICE_STOPPED:
                     stabilization = null;
+                    if (startIssued)
+                    {
+                        return ServiceOperationResult.Failure(
+                            $"Service stopped after start. Win32 exit code={status.Win32ExitCode}, service-specific exit code={status.ServiceSpecificExitCode}.");
+                    }
+
                     var start = ServiceHelper.StartService(entry.Name);
                     if (!start.Succeeded &&
                         (start.ErrorCode != ServiceAlreadyRunning) &&
@@ -57,6 +64,8 @@ public sealed class WindowsServiceManager : IServiceManager
                     {
                         return ServiceOperationResult.Failure($"Start service failed ({start.ErrorCode}): {start.Error}");
                     }
+
+                    startIssued = true;
                     break;
 
                 case SERVICE_STATUS_CURRENT_STATE.SERVICE_START_PENDING:

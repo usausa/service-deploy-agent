@@ -75,7 +75,7 @@ public sealed class DeployControllerTest
         Assert.Equal("old", await System.IO.File.ReadAllTextAsync(entry.BinPath, testCancel));
         Assert.Equal(2, starts);
         Assert.Empty(GetDeployDirectories(directory.Path));
-        Assert.Single(GetFailedDirectories(directory.Path));
+        Assert.Empty(GetFailedDirectories(directory.Path));
     }
 
     [Fact]

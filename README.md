@@ -81,5 +81,7 @@ svcdeploy config update -n WebApp -u https://server:50443/ -t xxxxxxxxxx
 ```
 
 ```
-svcdeploy deploy -n WebApp -d D:\Project\WebApplication\bin\Release\net5.0\publish\
+svcdeploy deploy -n WebApp -d D:\Project\WebApplication\bin\Release\net10.0\publish\
 ```
+
+`-c` is optional. Without it, the client reads and writes `%USERPROFILE%\.svcdeploy`.
